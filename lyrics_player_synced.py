@@ -1,189 +1,23 @@
-import re
-import math
-import tkinter as tk
-from pathlib import Path
-from tkinter import messagebox
-
-try:
-    import pygame
-except ImportError:
-    raise SystemExit('Install pygame first: py -m pip install pygame-ce')
-
-ROOT = Path(__file__).resolve().parent
-MP3 = ROOT / 'mp3'
-LRC = ROOT / 'lrc'
-for folder in (MP3, LRC):
-    folder.mkdir(exist_ok=True)
-
-
-def read_lrc(path):
-    text = path.read_text(encoding='utf-8-sig', errors='replace')
-    offset = re.search(r'\[offset:([+-]?\d+)\]', text, re.I)
-    shift = int(offset[1])/1000 if offset else 0
-    pattern = r'\[(\d+):(\d+(?:[.:]\d+)?)\]'
-    result = []
-    word_pattern = r'<(\d+):(\d+(?:[.:]\d+)?)>'
-    for line in text.splitlines():
-        words = re.sub(pattern, '', line).strip()
-        if not words:
-            continue
-        for minute, second in re.findall(pattern, line):
-            start = max(0, int(minute)*60 + float(second.replace(':','.')) + shift)
-            marks = []
-            clean = ''
-            cursor = 0
-            for mark in re.finditer(word_pattern, words):
-                clean += words[cursor:mark.start()]
-                when = int(mark[1])*60 + float(mark[2].replace(':','.')) + shift
-                marks.append((max(start, when), len(clean)))
-                cursor = mark.end()
-            clean += words[cursor:]
-            result.append((start, clean, marks))
-    return sorted(result, key=lambda item: item[0])
-
-
-# Animation settings (seconds)
-COLOR_INTERVAL = 5.0
-SLIDE_DURATION = 9.0
-LAST_LINE_DURATION = 3.0  # fallback when no following timestamp exists
-NAVY = '#092951'
-CREAM = '#f1edc4'
-
-
-class Player:
-    def __init__(self):
-        pygame.mixer.init()
-        self.root = tk.Tk()
-        self.root.title('Floating Lyrics')
-        self.root.geometry('1000x700')
-        self.root.configure(bg='#101217')
-        self.root.protocol('WM_DELETE_WINDOW', self.close)
-        self.root.bind('<Escape>', lambda e: self.library())
-        self.job = None
-        self.cards = {}
-        self.overlay = None
-        self.library()
-
-    def clear(self):
-        if self.job is not None:
-            self.root.after_cancel(self.job)
-            self.job = None
-        pygame.mixer.music.stop()
-        for window, label in self.cards.values():
-            window.destroy()
-        self.cards.clear()
-        if self.overlay is not None:
-            self.overlay.destroy()
-            self.overlay = None
-        for widget in self.root.winfo_children():
-            widget.destroy()
-
-    def library(self):
-        self.clear()
-        self.root.deiconify()
-        self.root.lift()
-        tk.Label(self.root, text='Music library', font=('Segoe UI', 25, 'bold'), bg='#101217', fg='#f1edc4').pack(pady=(35,10))
-        tk.Label(self.root, text='Choose a song • Add files to mp3/ and lrc/', bg='#101217', fg='#aeb8c8').pack()
-        self.songs = sorted((p for p in MP3.iterdir() if p.is_file() and p.suffix.lower() in {'.mp3','.wav','.ogg','.flac'}), key=lambda p:p.name.casefold())
-        self.listbox = tk.Listbox(self.root, bg='#171e29', fg='#f1edc4', selectbackground='#24466c', font=('Segoe UI', 15), relief='flat', highlightthickness=0)
-        self.listbox.pack(fill='both', expand=True, padx=70, pady=20)
-        for song in self.songs:
-            self.listbox.insert('end', song.stem)
-        self.listbox.bind('<Double-Button-1>', lambda e: self.choose())
-        self.listbox.bind('<Return>', lambda e: self.choose())
-        tk.Button(self.root, text='Play selected song', command=self.choose).pack(pady=5)
-        tk.Button(self.root, text='Refresh library', command=self.library).pack(pady=(5,25))
-
-    def choose(self):
-        selection = self.listbox.curselection()
-        if not selection:
-            return
-        song = self.songs[selection[0]]
-        match = next((p for p in LRC.iterdir() if p.is_file() and p.suffix.lower()=='.lrc' and p.stem.casefold()==song.stem.casefold()), None)
-        try:
-            self.lines = read_lrc(match) if match else []
-            self.clear()
-            pygame.mixer.music.load(str(song))
-            pygame.mixer.music.play()
-        except Exception as exc:
-            self.library()
-            messagebox.showerror('Playback error', str(exc))
-            return
-        self.root.withdraw()
-        self.overlay = tk.Toplevel(self.root)
-        self.overlay.overrideredirect(True)
-        self.overlay.attributes('-topmost', True)
-        self.overlay.geometry('+20+20')
-        tk.Button(self.overlay, text='Exit' if self.lines else 'No LRC found • Exit', command=self.library,
-                  bg='#222a36', fg='white', relief='flat', padx=18, pady=8).pack()
-        self.overlay.bind('<Escape>', lambda e: self.library())
-        self.tick()
-
-    def tick(self):
-        self.job = None
-        if not pygame.mixer.music.get_busy():
-            self.library()
-            return
-        t = max(0, pygame.mixer.music.get_pos()/1000)
-        w, h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        size = int(min(260, w*.24, h*.32))
-        active = set()
-        bg, fg = (CREAM, NAVY) if int(t / COLOR_INTERVAL) % 2 == 0 else (NAVY, CREAM)
-        for i, (start, words, marks) in enumerate(self.lines):
-            age = t-start
-            if age < 0:
-                break
-            following = next((line[0] for line in self.lines[i+1:] if line[0] > start), start + LAST_LINE_DURATION)
-            duration = max(.05, following - start)
-            travel = max(SLIDE_DURATION, duration + .4)
-            if age >= travel:
-                continue
-            active.add(i)
-            if i not in self.cards:
-                window = tk.Toplevel(self.root)
-                window.withdraw()
-                window.overrideredirect(True)
-                window.attributes('-topmost', True)
-                label = tk.Label(window, bg=bg, fg=fg, wraplength=int(size*.85),
-                                 font=('Segoe UI', max(10,int(size/12)), 'bold'), justify='center')
-                label.pack(fill='both', expand=True)
-                window.bind('<Escape>', lambda e: self.library())
-                self.cards[i] = (window, label)
-            window, label = self.cards[i]
-            x = int(w*(.24 if i%2==0 else .76)-size/2)
-            y = int((h-size)*(1-age/travel))
-            window.geometry(f'{size}x{size}+{x}+{max(0,y)}')
-            if window.state() == 'withdrawn':
-                window.deiconify()
-                window.update_idletasks()
-            window.configure(bg=bg)
-            if label.cget('bg') != bg:
-                label.configure(bg=bg, fg=fg)
-            # Destroy at the top edge; never pin a card there.
-            # Enhanced LRC word timestamps override interpolated line timing.
-            if marks:
-                count = 0
-                for j, (when, first) in enumerate(marks):
-                    if t < when:
-                        break
-                    end, last = marks[j+1] if j+1 < len(marks) else (max(following, when+.05), len(words))
-                    fraction = min(1, max(0, (t-when)/max(.05,end-when)))
-                    count = first + math.ceil((last-first)*fraction)
-            else:
-                count = min(len(words), math.ceil(len(words)*min(1, age/duration)))
-            shown = words[:count]
-            if label.cget('text') != shown:
-                label.configure(text=shown)
-        for i in list(self.cards):
-            if i not in active:
-                self.cards.pop(i)[0].destroy()
-        self.job = self.root.after(16,self.tick)
-
-    def close(self):
-        self.clear()
-        pygame.quit()
-        self.root.destroy()
-
-
-if __name__ == '__main__':
-    Player().root.mainloop()
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Floating Lyrics</title><style>
+*{box-sizing:border-box}body{margin:0;background:#101217;color:#f1edc4;font:16px 'Segoe UI',sans-serif}button,input{font:inherit}button{cursor:pointer;background:#222a36;color:#fff;border:1px solid #455166;border-radius:6px;padding:10px 16px}button:hover{background:#34445b}[hidden]{display:none!important}#library{max-width:720px;margin:8vh auto;padding:24px}h1{font-size:30px}p{color:#aeb8c8}#search{width:100%;padding:12px;background:#171e29;color:white;border:1px solid #455166;border-radius:6px}#songs{display:grid;gap:8px;margin:20px 0}#songs button{text-align:left}#stage{position:fixed;inset:0;overflow:hidden;background:#171717}#editor{position:absolute;inset:0;color:#aaa;font:13px/22px Consolas,monospace;overflow:hidden;pointer-events:none}#bar{background:#252526;padding:6px 15px;color:#ddd}#code{margin:12px 0 0 8%;white-space:pre}#cards{position:absolute;inset:0;overflow:hidden;pointer-events:none;--bg:#f1edc4;--fg:#092951}.note{position:absolute;top:0;left:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:7%;background:var(--bg);color:var(--fg);font-weight:700;overflow-wrap:anywhere;white-space:pre-wrap;will-change:transform;contain:layout paint style}#controls{position:absolute;z-index:2;top:12px;right:12px;display:flex;gap:8px;align-items:center}#notice{position:absolute;bottom:10px;left:12px;background:#222a36;padding:8px;border-radius:5px;color:white}#status{white-space:pre-wrap}
+#editor{background:#1e1e1e;font:13px/21px Consolas,'Courier New',monospace;color:#d4d4d4;display:flex;flex-direction:column}#bar{height:34px;flex:none;display:flex;align-items:center;gap:18px;background:#181818;border-bottom:1px solid #303030;font:12px 'Segoe UI',sans-serif;padding:0 12px}.workbench{display:flex;flex:1;min-height:0}.activity{width:48px;flex:none;background:#181818;border-right:1px solid #303030;color:#999;display:flex;align-items:center;flex-direction:column;gap:25px;padding-top:15px;font-size:23px}.explorer{width:190px;flex:none;background:#181818;border-right:1px solid #303030;font:13px/27px 'Segoe UI',sans-serif;padding:10px 12px;color:#bdbdbd}.explorer b{font-size:11px;font-weight:500;letter-spacing:.5px}.treefile{background:#292929;color:#ddd;margin:0 -12px;padding:0 12px}.editing{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}.tabs{height:36px;flex:none;background:#181818;display:flex;border-bottom:1px solid #303030;font:13px 'Segoe UI',sans-serif}.tabs span{padding:9px 15px;border-right:1px solid #303030}.tabs .selected{background:#1e1e1e;border-top:1px solid #007acc;color:#eee}.crumb{font:12px 'Segoe UI',sans-serif;padding:7px 16px;color:#aaa}.panes{display:flex;flex:1;min-height:0;overflow:hidden}.source{flex:1;min-width:0;overflow:hidden;position:relative}.source:after{content:'';position:absolute;left:72px;top:0;bottom:0;width:1px;background:#ffffff08}#code{margin:0;white-space:pre;font:inherit}.line{display:block;min-height:21px}.ln{display:inline-block;width:54px;text-align:right;margin-right:24px;color:#858585;user-select:none}.minimap{width:100px;flex:none;overflow:hidden;opacity:.55;padding:4px 8px;font:2px/3px monospace;white-space:pre}.statusbar{height:23px;flex:none;background:#181818;border-top:1px solid #333;display:flex;justify-content:space-between;padding:2px 12px;color:#aaa;font:12px 'Segoe UI',sans-serif}#controls{top:8px;right:10px}#controls button{padding:5px 12px;font-size:12px}@media(max-width:750px){.explorer,.minimap{display:none}.activity{width:32px}.ln{width:30px;margin-right:12px}#bar{gap:8px;font-size:10px}#bar span:last-child{display:none}}.desktop.overlay,.desktop.overlay #stage{background:transparent}.desktop.overlay #editor,.desktop.overlay #controls,.desktop.overlay #notice{display:none}</style><main id="library"><h1>Music library</h1><p>Choose a song • MP3 + LRC</p><input id="search" placeholder="Search songs…" aria-label="Search songs"><div id="songs"></div><button id="refresh">Refresh library</button><p id="status" role="status"></p></main><section id="stage" hidden><div id="editor" aria-hidden="true"><div id="bar"><span style="color:#3794ff;font-size:19px">◈</span><span>File　 Edit　 Selection　 View　 Go　 Run　 Terminal　 Help</span></div><div class="workbench"><aside class="activity"><span>▤</span><span>⌕</span><span>⑂</span><span>▷</span><span>▦</span></aside><aside class="explorer"><b>EXPLORER</b><div style="margin-top:10px;font-weight:600">⌄ FLOATING LYRICS</div><div>›　📁 mp3</div><div>›　📁 lrc</div><div class="treefile"><span style="color:#519aba">◆</span> lyrics_player.py</div><div><span style="color:#d7ba7d">{ }</span> songs.json</div><div><span style="color:#e37933">◇</span> index.html</div></aside><div class="editing"><div class="tabs"><span class="selected"><b style="color:#519aba">◆</b> lyrics_player.py　×</span><span>songs.json</span></div><div class="crumb">floating-lyrics　›　lyrics_player.py</div><div class="panes"><div class="source"><pre id="code"></pre></div><pre class="minimap" id="minimap"></pre></div></div></div><div class="statusbar"><span>⑂ main　　✓ 0 errors　　0 warnings</span><span>Spaces: 4　 UTF-8　 LF　 Python</span></div></div><div id="cards"></div><div id="controls"><button id="pause">Pause</button><button id="full">Fullscreen</button><button id="exit">Exit</button></div><div id="notice" hidden></div></section><audio id="audio" preload="auto"></audio><script>
+'use strict';
+const desktop=window.lyricsDesktop;
+const $=id=>document.getElementById(id), audio=$('audio'), cards=$('cards');
+const COLOR_INTERVAL=5, SLIDE_DURATION=9, LAST_LINE_DURATION=3, NAVY='#092951', CREAM='#f1edc4';
+let songs=[], lines=[], active=new Map(), frame=0, session=0, palette=-1;
+const stamp=(m,s)=>Number(m)*60+Number(s.replace(':','.'));
+function parseLRC(text){const shift=Number(text.match(/\[offset:([+-]?\d+)\]/i)?.[1]||0)/1000, result=[];for(const line of text.split(/\r?\n/)){const tags=[...line.matchAll(/\[(\d+):(\d+(?:[.:]\d+)?)\]/g)];const raw=line.replace(/\[(\d+):(\d+(?:[.:]\d+)?)\]/g,'').trim();if(!raw)continue;for(const tag of tags){const start=Math.max(0,stamp(tag[1],tag[2])+shift);let clean='',cursor=0,marks=[];for(const mark of raw.matchAll(/<(\d+):(\d+(?:[.:]\d+)?)>/g)){clean+=raw.slice(cursor,mark.index);marks.push([Math.max(start,stamp(mark[1],mark[2])+shift),clean.length]);cursor=mark.index+mark[0].length}clean+=raw.slice(cursor);result.push({start,words:clean,marks})}}result.sort((a,b)=>a.start-b.start);let next=Infinity;for(let i=result.length-1;i>=0;i--){if(i+1<result.length&&result[i+1].start>result[i].start)next=result[i+1].start;const r=result[i];r.following=Number.isFinite(next)?next:r.start+LAST_LINE_DURATION;r.duration=Math.max(.05,r.following-r.start);r.travel=Math.max(SLIDE_DURATION,r.duration+.4)}return result}
+function typed(r,t){if(!r.marks.length)return r.words.slice(0,Math.ceil(r.words.length*Math.min(1,(t-r.start)/r.duration)));let count=0;for(let j=0;j<r.marks.length;j++){const [when,first]=r.marks[j];if(t<when)break;const [end,last]=r.marks[j+1]||[Math.max(r.following,when+.05),r.words.length];count=first+Math.ceil((last-first)*Math.min(1,Math.max(0,(t-when)/Math.max(.05,end-when))))}return r.words.slice(0,count)}
+function tick(){const t=audio.currentTime,w=innerWidth,h=innerHeight,size=Math.floor(Math.min(260,w*.24,h*.32)),p=Math.floor(t/COLOR_INTERVAL)%2;if(p!==palette){palette=p;cards.style.setProperty('--bg',p?NAVY:CREAM);cards.style.setProperty('--fg',p?CREAM:NAVY)}const keep=new Set();for(let i=0;i<lines.length;i++){const r=lines[i],age=t-r.start;if(age<0)break;if(age>=r.travel)continue;keep.add(i);let el=active.get(i);if(!el){el=document.createElement('div');el.className='note';cards.append(el);active.set(i,el)}const x=w*(i%2?.76:.24)-size/2,y=(h-size)*(1-age/r.travel);el.style.width=el.style.height=size+'px';el.style.padding=size*.075+'px';el.style.fontSize=Math.max(10,Math.floor(size/12))+'px';el.style.transform=`translate3d(${x}px,${y}px,0)`;const shown=typed(r,t);if(el.textContent!==shown)el.textContent=shown}for(const [i,el] of active)if(!keep.has(i)){el.remove();active.delete(i)}frame=requestAnimationFrame(tick)}
+function stop(){desktop?.library();session++;cancelAnimationFrame(frame);audio.pause();audio.removeAttribute('src');audio.load();cards.replaceChildren();active.clear();lines=[];$('stage').hidden=true;$('library').hidden=false;if(document.fullscreenElement)document.exitFullscreen().catch(()=>{})}
+function render(){const q=$('search').value.toLowerCase();$('songs').replaceChildren();for(const s of songs.filter(s=>s.name.toLowerCase().includes(q))){const b=document.createElement('button');b.textContent='▶  '+s.name;b.onclick=()=>play(s);$('songs').append(b)}}
+const path=p=>p.split('/').map(encodeURIComponent).join('/');
+async function load(){try{const res=await fetch('songs.json',{cache:'no-store'});if(!res.ok)throw Error('songs.json not found');const list=await res.json();if(!Array.isArray(list))throw Error('songs.json must be an array');songs=list.map(s=>{if(typeof s==='string'){const file=s.includes('/')?s:'mp3/'+s,stem=file.split('/').pop().replace(/\.[^.]+$/,'');return {name:stem,mp3:file,lrc:'lrc/'+stem+'.lrc'}}return s}).filter(s=>s&&typeof s.name==='string'&&typeof s.mp3==='string');render();$('status').textContent=songs.length?'':'Add songs to songs.json.'}catch(e){$('status').textContent=e.message+' • Use GitHub Pages or a local HTTP server.'}}
+async function play(s){const token=++session;$('status').textContent='Loading '+s.name+'…';let parsed=[];try{if(s.lrc){const r=await fetch(path(s.lrc));if(r.ok)parsed=parseLRC(await r.text())}}catch{}if(token!==session)return;lines=parsed;audio.src=path(s.mp3);$('library').hidden=true;$('stage').hidden=false;desktop?.overlay();$('notice').hidden=!!lines.length;$('notice').textContent='No matching LRC found';$('pause').textContent='Pause';try{await audio.play()}catch(e){if(token!==session)return;$('pause').textContent='Play';$('notice').hidden=false;$('notice').textContent='Press Play to start audio.'}if(token===session)tick()}
+$('exit').onclick=stop;$('refresh').onclick=load;$('search').oninput=render;$('pause').onclick=async()=>{if(audio.paused){try{await audio.play();$('pause').textContent='Pause';$('notice').hidden=!!lines.length}catch{$('notice').hidden=false;$('notice').textContent='Unable to play this audio file.'}}else{audio.pause();$('pause').textContent='Play'}};$('full').onclick=()=>{if(desktop){desktop.toggleClickThrough();return;}if(document.fullscreenElement)document.exitFullscreen();else $('stage').requestFullscreen?.().catch(()=>{})};audio.onended=stop;audio.onerror=()=>{if(!$('stage').hidden){$('notice').hidden=false;$('notice').textContent='Audio could not load. Check filename and format.'}};document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('stage').hidden)stop()});
+const source = "import re\nimport math\nimport tkinter as tk\nfrom pathlib import Path\nfrom tkinter import messagebox\n\ntry:\n    import pygame\nexcept ImportError:\n    raise SystemExit('Install pygame first: py -m pip install pygame-ce')\n\nROOT = Path(__file__).resolve().parent\nMP3 = ROOT / 'mp3'\nLRC = ROOT / 'lrc'\nfor folder in (MP3, LRC):\n    folder.mkdir(exist_ok=True)\n\n\ndef read_lrc(path):\n    text = path.read_text(encoding='utf-8-sig', errors='replace')\n    offset = re.search(r'\\[offset:([+-]?\\d+)\\]', text, re.I)\n    shift = int(offset[1])/1000 if offset else 0\n    pattern = r'\\[(\\d+):(\\d+(?:[.:]\\d+)?)\\]'\n    result = []\n    word_pattern = r'<(\\d+):(\\d+(?:[.:]\\d+)?)>'\n    for line in text.splitlines():\n        words = re.sub(pattern, '', line).strip()\n        if not words:\n            continue\n        for minute, second in re.findall(pattern, line):\n            start = max(0, int(minute)*60 + float(second.replace(':','.')) + shift)\n            marks = []\n            clean = ''\n            cursor = 0\n            for mark in re.finditer(word_pattern, words):\n                clean += words[cursor:mark.start()]\n                when = int(mark[1])*60 + float(mark[2].replace(':','.')) + shift\n                marks.append((max(start, when), len(clean)))\n                cursor = mark.end()\n            clean += words[cursor:]\n            result.append((start, clean, marks))\n    return sorted(result, key=lambda item: item[0])\n\n\n# Animation settings (seconds)\nCOLOR_INTERVAL = 5.0\nSLIDE_DURATION = 9.0\nLAST_LINE_DURATION = 3.0  # fallback when no following timestamp exists\nNAVY = '#092951'\nCREAM = '#f1edc4'\n\n\nclass Player:\n    def __init__(self):\n        pygame.mixer.init()\n        self.root = tk.Tk()\n        self.root.title('Floating Lyrics')\n        self.root.geometry('1000x700')\n        self.root.configure(bg='#101217')\n        self.root.protocol('WM_DELETE_WINDOW', self.close)\n        self.root.bind('<Escape>', lambda e: self.library())\n        self.job = None\n        self.cards = {}\n        self.overlay = None\n        self.library()\n\n    def clear(self):\n        if self.job is not None:\n            self.root.after_cancel(self.job)\n            self.job = None\n        pygame.mixer.music.stop()\n        for window, label in self.cards.values():\n            window.destroy()\n        self.cards.clear()\n        if self.overlay is not None:\n            self.overlay.destroy()\n            self.overlay = None\n        for widget in self.root.winfo_children():\n            widget.destroy()\n\n    def library(self):\n        self.clear()\n        self.root.deiconify()\n        self.root.lift()\n        tk.Label(self.root, text='Music library', font=('Segoe UI', 25, 'bold'), bg='#101217', fg='#f1edc4').pack(pady=(35,10))\n        tk.Label(self.root, text='Choose a song \u2022 Add files to mp3/ and lrc/', bg='#101217', fg='#aeb8c8').pack()\n        self.songs = sorted((p for p in MP3.iterdir() if p.is_file() and p.suffix.lower() in {'.mp3','.wav','.ogg','.flac'}), key=lambda p:p.name.casefold())\n        self.listbox = tk.Listbox(self.root, bg='#171e29', fg='#f1edc4', selectbackground='#24466c', font=('Segoe UI', 15), relief='flat', highlightthickness=0)\n        self.listbox.pack(fill='both', expand=True, padx=70, pady=20)\n        for song in self.songs:\n            self.listbox.insert('end', song.stem)\n        self.listbox.bind('<Double-Button-1>', lambda e: self.choose())\n        self.listbox.bind('<Return>', lambda e: self.choose())\n        tk.Button(self.root, text='Play selected song', command=self.choose).pack(pady=5)\n        tk.Button(self.root, text='Refresh library', command=self.library).pack(pady=(5,25))\n\n    def choose(self):\n        selection = self.listbox.curselection()\n        if not selection:\n            return\n        song = self.songs[selection[0]]\n        match = next((p for p in LRC.iterdir() if p.is_file() and p.suffix.lower()=='.lrc' and p.stem.casefold()==song.stem.casefold()), None)\n        try:\n            self.lines = read_lrc(match) if match else []\n            self.clear()\n            pygame.mixer.music.load(str(song))\n            pygame.mixer.music.play()\n        except Exception as exc:\n            self.library()\n            messagebox.showerror('Playback error', str(exc))\n            return\n        self.root.withdraw()\n        self.overlay = tk.Toplevel(self.root)\n        self.overlay.overrideredirect(True)\n        self.overlay.attributes('-topmost', True)\n        self.overlay.geometry('+20+20')\n        tk.Button(self.overlay, text='Exit' if self.lines else 'No LRC found \u2022 Exit', command=self.library,\n                  bg='#222a36', fg='white', relief='flat', padx=18, pady=8).pack()\n        self.overlay.bind('<Escape>', lambda e: self.library())\n        self.tick()\n\n    def tick(self):\n        self.job = None\n        if not pygame.mixer.music.get_busy():\n            self.library()\n            return\n        t = max(0, pygame.mixer.music.get_pos()/1000)\n        w, h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()\n        size = int(min(260, w*.24, h*.32))\n        active = set()\n        bg, fg = (CREAM, NAVY) if int(t / COLOR_INTERVAL) % 2 == 0 else (NAVY, CREAM)\n        for i, (start, words, marks) in enumerate(self.lines):\n            age = t-start\n            if age < 0:\n                break\n            following = next((line[0] for line in self.lines[i+1:] if line[0] > start), start + LAST_LINE_DURATION)\n            duration = max(.05, following - start)\n            travel = max(SLIDE_DURATION, duration + .4)\n            if age >= travel:\n                continue\n            active.add(i)\n            if i not in self.cards:\n                window = tk.Toplevel(self.root)\n                window.withdraw()\n                window.overrideredirect(True)\n                window.attributes('-topmost', True)\n                label = tk.Label(window, bg=bg, fg=fg, wraplength=int(size*.85),\n                                 font=('Segoe UI', max(10,int(size/12)), 'bold'), justify='center')\n                label.pack(fill='both', expand=True)\n                window.bind('<Escape>', lambda e: self.library())\n                self.cards[i] = (window, label)\n            window, label = self.cards[i]\n            x = int(w*(.24 if i%2==0 else .76)-size/2)\n            y = int((h-size)*(1-age/travel))\n            window.geometry(f'{size}x{size}+{x}+{max(0,y)}')\n            if window.state() == 'withdrawn':\n                window.deiconify()\n                window.update_idletasks()\n            window.configure(bg=bg)\n            if label.cget('bg') != bg:\n                label.configure(bg=bg, fg=fg)\n            # Destroy at the top edge; never pin a card there.\n            # Enhanced LRC word timestamps override interpolated line timing.\n            if marks:\n                count = 0\n                for j, (when, first) in enumerate(marks):\n                    if t < when:\n                        break\n                    end, last = marks[j+1] if j+1 < len(marks) else (max(following, when+.05), len(words))\n                    fraction = min(1, max(0, (t-when)/max(.05,end-when)))\n                    count = first + math.ceil((last-first)*fraction)\n            else:\n                count = min(len(words), math.ceil(len(words)*min(1, age/duration)))\n            shown = words[:count]\n            if label.cget('text') != shown:\n                label.configure(text=shown)\n        for i in list(self.cards):\n            if i not in active:\n                self.cards.pop(i)[0].destroy()\n        self.job = self.root.after(16,self.tick)\n\n    def close(self):\n        self.clear()\n        pygame.quit()\n        self.root.destroy()\n\n\nif __name__ == '__main__':\n    Player().root.mainloop()\n";
+const tokenPattern=/(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:import|from|as|def|class|return|if|else|elif|for|in|while|try|except|finally|raise|with|lambda|not|and|or|is|continue|break|pass)\b|\b(?:True|False|None)\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*(?=\s*\())/g;
+function highlight(line,target){let pos=0;for(const m of line.matchAll(tokenPattern)){target.append(document.createTextNode(line.slice(pos,m.index)));const span=document.createElement('span'),v=m[0];span.textContent=v;span.style.color=v.startsWith('#')?'#6a9955':/^["']/.test(v)?'#ce9178':/^\d/.test(v)?'#b5cea8':/^(True|False|None)$/.test(v)?'#569cd6':/^(import|from|as|def|class|return|if|else|elif|for|in|while|try|except|finally|raise|with|lambda|not|and|or|is|continue|break|pass)$/.test(v)?'#c586c0':'#dcdcaa';target.append(span);pos=m.index+v.length}target.append(document.createTextNode(line.slice(pos)))}
+if(desktop){document.body.classList.add('desktop');$('full').hidden=true;desktop.onExit(stop);desktop.onPause(()=>$('pause').click());desktop.onMode(v=>document.body.classList.toggle('overlay',v));}source.split('\n').forEach((line,i)=>{const row=document.createElement('span');row.className='line';const n=document.createElement('span');n.className='ln';n.textContent=i+1;row.append(n);highlight(line,row);$('code').append(row);highlight(line,$('minimap'));$('minimap').append('\n')});load();
+</script></html>
